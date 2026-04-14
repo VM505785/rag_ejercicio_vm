@@ -1,9 +1,11 @@
 import logging
+import time
 from typing import Any, Dict, List
 
 from opensearchpy import OpenSearch
 
 from src.constants import OPENSEARCH_HOST, OPENSEARCH_INDEX, OPENSEARCH_PORT
+from src.telemetry import tracer, search_latency, search_results_count
 from src.utils import setup_logging
 
 # Initialize logger
@@ -34,42 +36,47 @@ def hybrid_search(
 ) -> List[Dict[str, Any]]:
     """
     Performs a hybrid search combining text-based and vector-based queries.
-
-    Args:
-        query_text (str): The text query for text-based search.
-        query_embedding (List[float]): Embedding vector for vector-based search.
-        top_k (int, optional): Number of top results to retrieve. Defaults to 5.
-
-    Returns:
-        List[Dict[str, Any]]: List of search results from OpenSearch.
     """
-    client = get_opensearch_client()
+    with tracer.start_as_current_span("hybrid_search") as span:
+        span.set_attribute("search.query_length", len(query_text))
+        span.set_attribute("search.top_k", top_k)
+        span.set_attribute("search.index", OPENSEARCH_INDEX)
 
-    query_body = {
-        "_source": {"exclude": ["embedding"]},  # Exclude embeddings from the results
-        "query": {
-            "hybrid": {
-                "queries": [
-                    {"match": {"text": {"query": query_text}}},  # Text-based search
-                    {
-                        "knn": {
-                            "embedding": {
-                                "vector": query_embedding,
-                                "k": top_k,
+        start = time.time()
+        client = get_opensearch_client()
+
+        query_body = {
+            "_source": {"exclude": ["embedding"]},
+            "query": {
+                "hybrid": {
+                    "queries": [
+                        {"match": {"text": {"query": query_text}}},
+                        {
+                            "knn": {
+                                "embedding": {
+                                    "vector": query_embedding,
+                                    "k": top_k,
+                                }
                             }
-                        }
-                    },
-                ]
-            }
-        },
-        "size": top_k,
-    }
+                        },
+                    ]
+                }
+            },
+            "size": top_k,
+        }
 
-    response = client.search(
-        index=OPENSEARCH_INDEX, body=query_body, search_pipeline="nlp-search-pipeline"
-    )
-    logger.info(f"Hybrid search completed for query '{query_text}' with top_k={top_k}.")
+        response = client.search(
+            index=OPENSEARCH_INDEX, body=query_body, search_pipeline="nlp-search-pipeline"
+        )
 
-    # Type casting for compatibility with expected return type
-    hits: List[Dict[str, Any]] = response["hits"]["hits"]
-    return hits
+        elapsed_ms = (time.time() - start) * 1000
+        search_latency.record(elapsed_ms)
+
+        hits: List[Dict[str, Any]] = response["hits"]["hits"]
+        search_results_count.record(len(hits))
+
+        span.set_attribute("search.latency_ms", elapsed_ms)
+        span.set_attribute("search.results_count", len(hits))
+        logger.info(f"Hybrid search completed for query '{query_text}' with top_k={top_k}.")
+
+        return hits

@@ -3,6 +3,7 @@ test_carbot_resultados.xlsx
 test_carbot_resultados_deepseek3-2.xlsx
 test_carbot_resultados_gpt41mini.xlsx
 test_carbot.xlsx
+METRICAS_DASHBOARD.md
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
