@@ -1,9 +1,11 @@
 # src/chat.py
 
 import logging
+import time
 from typing import Dict, Iterable, List, Optional
 
 import requests
+from opentelemetry import trace
 
 from src.constants import (
     ASSYMETRIC_EMBEDDING,
@@ -13,6 +15,7 @@ from src.constants import (
 )
 from src.embeddings import generate_embedding
 from src.opensearch import hybrid_search
+from src.telemetry import tracer, query_counter, llm_latency
 from src.utils import setup_logging
 
 logger = logging.getLogger(__name__)
@@ -23,29 +26,42 @@ setup_logging()
 # Streaming via Gateway
 # -------------------------------
 def run_chat_streaming(prompt: str, temperature: float) -> Optional[Iterable[str]]:
-    try:
-        headers = {
-            "X-Gateway-API-Key": GATEWAY_API_KEY,
-            "Content-Type": "application/json",
-        }
-        body = {
-            "model": GATEWAY_CHAT_MODEL,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": temperature,
-            "stream": True,
-        }
-        resp = requests.post(
-            f"{GATEWAY_URL}/v1/chat/completions",
-            headers=headers,
-            json=body,
-            stream=True,
-        )
-        resp.raise_for_status()
-        return resp
+    with tracer.start_as_current_span("llm_call") as span:
+        span.set_attribute("llm.model", GATEWAY_CHAT_MODEL)
+        span.set_attribute("llm.temperature", temperature)
+        span.set_attribute("llm.prompt_length", len(prompt))
 
-    except Exception as e:
-        logger.error(f"Error en streaming del gateway: {e}")
-        return None
+        start = time.time()
+        try:
+            headers = {
+                "X-Gateway-API-Key": GATEWAY_API_KEY,
+                "Content-Type": "application/json",
+            }
+            body = {
+                "model": GATEWAY_CHAT_MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": temperature,
+                "stream": True,
+            }
+            resp = requests.post(
+                f"{GATEWAY_URL}/v1/chat/completions",
+                headers=headers,
+                json=body,
+                stream=True,
+            )
+            resp.raise_for_status()
+
+            elapsed_ms = (time.time() - start) * 1000
+            llm_latency.record(elapsed_ms)
+            span.set_attribute("llm.ttfb_ms", elapsed_ms)
+
+            return resp
+
+        except Exception as e:
+            span.set_status(trace.StatusCode.ERROR, str(e))
+            span.record_exception(e)
+            logger.error(f"Error en streaming del gateway: {e}")
+            return None
 
 
 # -------------------------------
@@ -155,32 +171,42 @@ def generate_response_streaming(
     chat_history: Optional[List[Dict[str, str]]] = None,
 ) -> Optional[Iterable[str]]:
 
-    chat_history = chat_history or []
-    history = chat_history[-10:]
+    with tracer.start_as_current_span("rag_pipeline") as span:
+        query_counter.add(1, {"model": GATEWAY_CHAT_MODEL})
+        span.set_attribute("rag.query", query)
+        span.set_attribute("rag.model", GATEWAY_CHAT_MODEL)
+        span.set_attribute("rag.use_hybrid_search", use_hybrid_search)
+        span.set_attribute("rag.num_results", num_results)
 
-    context = ""
+        chat_history = chat_history or []
+        history = chat_history[-10:]
 
-    if use_hybrid_search:
-        logger.info("Ejecutando hybrid search.")
+        context = ""
 
-        if ASSYMETRIC_EMBEDDING:
-            prefixed_query = f"query: {query}"
-        else:
-            prefixed_query = query
+        if use_hybrid_search:
+            logger.info("Ejecutando hybrid search.")
 
-        query_embedding = generate_embedding(prefixed_query)
-        results = hybrid_search(query, query_embedding, top_k=num_results)
+            if ASSYMETRIC_EMBEDDING:
+                prefixed_query = f"query: {query}"
+            else:
+                prefixed_query = query
 
-        logger.info(f"{len(results)} resultados recuperados.")
+            query_embedding = generate_embedding(prefixed_query)
+            results = hybrid_search(query, query_embedding, top_k=num_results)
 
-        max_chars = 3000
-        for i, r in enumerate(results):
-            chunk = r["_source"]["text"]
-            if len(context) + len(chunk) > max_chars:
-                break
-            context += f"[Doc {i}]\n{chunk}\n\n"
+            logger.info(f"{len(results)} resultados recuperados.")
+            span.set_attribute("rag.results_count", len(results))
 
-    prompt = prompt_template(query, context, history)
-    logger.info(f"Prompt length: {len(prompt)} chars")
+            max_chars = 3000
+            for i, r in enumerate(results):
+                chunk = r["_source"]["text"]
+                if len(context) + len(chunk) > max_chars:
+                    break
+                context += f"[Doc {i}]\n{chunk}\n\n"
 
-    return run_chat_streaming(prompt, temperature)
+        span.set_attribute("rag.context_length", len(context))
+        prompt = prompt_template(query, context, history)
+        logger.info(f"Prompt length: {len(prompt)} chars")
+        span.set_attribute("rag.prompt_length", len(prompt))
+
+        return run_chat_streaming(prompt, temperature)

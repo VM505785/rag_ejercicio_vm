@@ -29,3 +29,7 @@ LOG_FILE_PATH = "logs/app.log"
 OPENSEARCH_HOST = "localhost"
 OPENSEARCH_PORT = 9200
 OPENSEARCH_INDEX = "documents"
+
+# SigNoz / OpenTelemetry
+SIGNOZ_ENDPOINT = os.getenv("SIGNOZ_ENDPOINT", "http://localhost:4317")
+SIGNOZ_SERVICE_NAME = os.getenv("SIGNOZ_SERVICE_NAME", "carbot-rag")

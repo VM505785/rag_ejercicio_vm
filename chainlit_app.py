@@ -3,6 +3,7 @@
 import json
 import logging
 from src.utils import setup_logging
+from src.telemetry import init_telemetry
 import chainlit as cl
 
 from src.chat import generate_response_streaming
@@ -11,6 +12,7 @@ from src.opensearch import get_opensearch_client
 from src.ingestion import create_index
 
 setup_logging()
+init_telemetry()
 logger = logging.getLogger(__name__)
 MAX_HISTORY_MESSAGES = 10
 
